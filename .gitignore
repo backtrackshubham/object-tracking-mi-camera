@@ -1,0 +1,10 @@
+config/go2rtc.yaml
+config/cameras.yaml
+config/*.json
+config/*.local.yaml
+.env
+*.log
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store

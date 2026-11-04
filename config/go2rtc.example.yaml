@@ -1,0 +1,25 @@
+api:
+  listen: "127.0.0.1:1984"
+rtsp:
+  listen: "127.0.0.1:8554"
+webrtc:
+  listen: ":8555"
+log:
+  level: info
+
+xiaomi:
+  "<XIAOMI_USER_ID>": "<XIAOMI_CLOUD_TOKEN>"
+
+streams:
+  cam34:
+    - xiaomi://<XIAOMI_USER_ID>:<REGION>@<CAMERA_IP>?did=<CAMERA_DID>&model=<CAMERA_MODEL>
+  cam34sub:
+    - xiaomi://<XIAOMI_USER_ID>:<REGION>@<CAMERA_IP>?did=<CAMERA_DID>&model=<CAMERA_MODEL>&subtype=1
+  cam35:
+    - xiaomi://<XIAOMI_USER_ID>:<REGION>@<CAMERA_IP>?did=<CAMERA_DID>&model=<CAMERA_MODEL>
+  cam35sub:
+    - xiaomi://<XIAOMI_USER_ID>:<REGION>@<CAMERA_IP>?did=<CAMERA_DID>&model=<CAMERA_MODEL>&subtype=1
+  cam34_h264:
+    - ffmpeg:rtsp://127.0.0.1:8554/cam34#video=h264
+  cam35_h264:
+    - ffmpeg:rtsp://127.0.0.1:8554/cam35#video=h264

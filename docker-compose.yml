@@ -1,0 +1,18 @@
+services:
+  tracker:
+    build: .
+    image: mi-camera-object-tracking:latest
+    container_name: mi-camera-tracker
+    network_mode: host
+    user: "1000:1000"
+    restart: unless-stopped
+    volumes:
+      - ./config:/config
+    environment:
+      - TZ=Asia/Kolkata
+      - CONFIG_FILE=/config/cameras.yaml
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

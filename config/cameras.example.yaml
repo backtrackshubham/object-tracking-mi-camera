@@ -1,0 +1,23 @@
+xiaomi:
+  user: "<XIAOMI_USER_ID>"
+  region: "<REGION>"
+
+defaults:
+  ort_threads: 2
+  return_after: 45
+  home_tolerance: 5
+  home_settle: 4
+
+cameras:
+  livingroom:
+    run_tracking: true
+    stream: cam34
+    did: "<CAMERA_DID>"
+    port: 8099
+    home_file: livingroom.json
+  bedroom:
+    run_tracking: false
+    stream: cam35
+    did: "<CAMERA_DID>"
+    port: 8100
+    home_file: bedroom.json
