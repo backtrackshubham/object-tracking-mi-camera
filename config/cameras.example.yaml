@@ -7,6 +7,12 @@ defaults:
   return_after: 45
   home_tolerance: 5
   home_settle: 4
+  h_step: 3
+  v_step: 9
+
+web:
+  listen: "0.0.0.0"
+  port: 31456
 
 cameras:
   livingroom:

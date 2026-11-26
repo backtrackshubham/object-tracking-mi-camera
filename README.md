@@ -14,6 +14,7 @@ The service runs in Docker, is configured entirely from YAML, and supports multi
 - [Hardware and software requirements](#hardware-and-software-requirements)
 - [Repository layout](#repository-layout)
 - [Quick start](#quick-start)
+- [Web control panel](#web-control-panel)
 - [Configuration reference](#configuration-reference)
 - [API specification](#api-specification)
 - [Operations](#operations)
@@ -67,6 +68,7 @@ The reference hardware is a **Xiaomi 360° Home Security Camera 1080p 2i** (mode
 - Returns to a saved default PTZ position after 30–60 seconds without a person (default: 45 s).
 - Per-camera `run_tracking` startup policy.
 - API start/stop; `/stop` releases the model and returns to standby.
+- Responsive web control panel: camera list, live preview, status, hold/release, set home, and manual PTZ.
 - Automatic camera-IP refresh after DHCP changes.
 - Multi-camera supervisor with restart-on-crash.
 - Docker deployment with log rotation and a mounted config directory.
@@ -110,9 +112,11 @@ PTZ commands use MISS opcode `0x112`:
 | `3` | up |
 | `4` | down |
 
-The camera replies with `{"ret":0,"angle":N,"elevation":M}`. Those values are the position feedback used by the default-position logic.
+The camera replies with `{"ret":0,"angle":N,"elevation":M}`. That reply is the position **before** the step is applied, so the tracker adds the configured step size (`h_step` default `3°`, `v_step` default `9°`) to keep its `angle`/`elevation` state at the real post-step position. Without this compensation the state lags one step, so "home reached" is reported after the camera has already stepped one step past the target.
 
-There is **no absolute-goto command** in the Xiaomi protocol. The default position is reached by stepping until the reported angle/elevation are within `home_tolerance` (default `5°`).
+The tracker also subscribes to the camera's motor-event stream (`/api/xiaomi/motion`) and takes the post-move event as the real position. This keeps `/status` accurate while tracking is frozen with `/hold`, or when the camera is moved from the Mi Home app, without sending any extra PTZ command. Events that echo a tracker command are ignored for one `settle` period so they cannot overwrite the compensated state.
+
+There is **no absolute-goto command** in the Xiaomi protocol. The default position is reached by stepping until the (compensated) angle/elevation are within `home_tolerance` (default `5°`).
 
 A movement budget limits how many steps can be sent per minute (default `20`).
 
@@ -175,6 +179,9 @@ Tested on an x86_64 host with 4 cores and 7.7 GB RAM, running two trackers along
 ├── entrypoint.sh           # execs supervisor.py
 ├── supervisor.py           # validates config, starts go2rtc + trackers, restarts crashes
 ├── tracker.py              # detector, controller, per-camera HTTP API
+├── web.py                  # small web UI + loopback proxy to the trackers
+├── web/
+│   └── index.html          # single-page camera control panel
 ├── go2rtc                  # patched go2rtc binary (linux/amd64)
 ├── yolo11n.onnx            # YOLO11n detection model
 ├── .dockerignore
@@ -265,6 +272,9 @@ docker compose up -d --build
 docker compose logs -f
 ```
 
+Then open the control panel at `http://<host-ip>:31456` (see
+[Web control panel](#web-control-panel)).
+
 ### 4. Set default positions
 
 For each camera:
@@ -325,6 +335,34 @@ ssh -L 1984:127.0.0.1:1984 -L 8554:127.0.0.1:8554 user@host
 
 `cam34_h264` / `cam35_h264` are defined in `config/go2rtc.yaml` (and the example).
 
+## Web control panel
+
+`web.py` is started by the supervisor and serves one responsive page. It lists
+the cameras from `cameras.yaml`, aggregates each tracker's `/status`, proxies
+control calls to the per-camera trackers on loopback, and proxies the tracker's
+`/snapshot` JPEG for the preview. It does not expose go2rtc.
+
+Open:
+
+```
+http://<host-ip>:31456
+```
+
+- **Home:** one card per camera with state, angle/elevation, and a hold badge.
+- **Camera page:** live preview in the upper-right quarter, status, hold/release,
+  set home, go home, read position, start/stop, and a pan/tilt D-pad.
+- The preview is a JPEG refreshed about three times a second from the frames the
+  detector already decodes. It requires the tracker to be running; press **Start**
+  for a standby camera.
+- For full-rate playback use the go2rtc `stream.html` links under
+  [Live view](#live-view).
+
+`web.listen` and `web.port` are optional in `cameras.yaml` (defaults
+`0.0.0.0:31456`). The panel is **unauthenticated**: keep it on the LAN, or set
+`web.listen: "127.0.0.1"` and tunnel `31456`.
+
+---
+
 ## Configuration reference
 
 ### `config/cameras.yaml` (local, gitignored)
@@ -339,6 +377,10 @@ Copy from `config/cameras.example.yaml`; the real file is never committed.
 | `defaults.return_after` | seconds | no | No-person time before returning home (default `45`). |
 | `defaults.home_tolerance` | degrees | no | Acceptable angle/elevation error for "home" (default `5`). |
 | `defaults.home_settle` | seconds | no | Wait after each home probe/step (default `4`). |
+| `defaults.h_step` | degrees | no | Horizontal degrees moved per PTZ step, used to compensate the lagging reply (default `3`). |
+| `defaults.v_step` | degrees | no | Vertical degrees moved per PTZ step, used to compensate the lagging reply (default `9`). |
+| `web.listen` | string | no | Control-panel bind address (default `0.0.0.0`). |
+| `web.port` | int | no | Control-panel port (default `31456`). |
 | `cameras.<label>` | mapping | yes | One entry per camera. The key is the label used in logs and status. |
 | `run_tracking` | bool | no | Start tracking at process startup (default `false`). |
 | `stream` | string | yes | `go2rtc` stream name. |
@@ -349,6 +391,8 @@ Copy from `config/cameras.example.yaml`; the real file is never committed.
 | `return_after` | seconds | no | Per-camera override. |
 | `home_tolerance` | degrees | no | Per-camera override. |
 | `home_settle` | seconds | no | Per-camera override. |
+| `h_step` | degrees | no | Per-camera override of `defaults.h_step`. |
+| `v_step` | degrees | no | Per-camera override of `defaults.v_step`. |
 | `fps` | float | no | Frame rate for the tracker's ffmpeg reader (default `4`). |
 | `dead_zone` | float | no | Normalised centre dead zone (default `0.12`). |
 | `min_area` | float | no | Minimum person box area as a fraction of the frame (default `0.01`). |
@@ -427,9 +471,11 @@ ssh -L 8099:127.0.0.1:8099 user@host
   "last_error": [0.03, -0.02],
   "last_move_at": 1793725111.6,
   "last_seen_at": 1793725178.2,
-  "stream_ip": "192.168.1.41",
+  "stream_ip": "192.168.1.50",
   "angle": 74,
   "elevation": 47,
+  "position_ts": 1793725179.4,
+  "position_source": "feed",
   "home": {"angle": 74, "elevation": 47},
   "returning": false,
   "hold": false
@@ -445,7 +491,9 @@ ssh -L 8099:127.0.0.1:8099 user@host
 | `last_error` | Last normalised centre error `[ex, ey]`. |
 | `last_move_at`, `last_seen_at` | Unix epoch seconds. |
 | `stream_ip` | Camera IP last resolved by the IP refresh. |
-| `angle`, `elevation` | Last known PTZ position (degrees), or `null`. |
+| `angle`, `elevation` | Current PTZ position (degrees), or `null`. Kept live from the camera's motor-event stream, so it also follows moves made from Mi Home. |
+| `position_ts` | When `angle`/`elevation` last changed (Unix epoch seconds). |
+| `position_source` | `command` (from a tracker PTZ reply) or `feed` (from the camera's motor-event stream). |
 | `home` | Saved default position, or `null`. |
 | `returning` | A return-to-home sequence is in progress. |
 | `hold` | Tracking moves are frozen by `/hold`. |
@@ -463,6 +511,8 @@ ssh -L 8099:127.0.0.1:8099 user@host
 | `POST` | `/home/read` | Probe and return the current `angle`/`elevation` without saving. |
 | `POST` | `/home/set` | Probe and save the current position as the default. |
 | `POST` | `/home/goto` | Force a return to the saved default, even if people are present. |
+| `GET` | `/snapshot` | Latest preview frame as `image/jpeg`; `503` until a fresh frame exists. |
+| `POST` | `/move?dir=left\|right\|up\|down` | Move one step in a direction (`h_step`/`v_step`). |
 
 #### `POST /start`
 
@@ -638,6 +688,7 @@ The camera's own SMB/NAS recordings are managed by the camera and are separate f
 - The Xiaomi cloud token lives only in `config/go2rtc.yaml`, which is **gitignored** and mounted at runtime.
 - `config/` is excluded from the Docker build context, so the token is never baked into an image.
 - The tracking APIs bind to `127.0.0.1`; use SSH tunnels for remote access.
+- The web control panel binds `0.0.0.0:31456` by default and is unauthenticated. It proxies only the configured camera labels and their trackers; it does not expose go2rtc. Set `web.listen: "127.0.0.1"` to require a tunnel.
 - The Xiaomi cloud is used only for the initial key exchange; video stays on the LAN.
 - The patched `go2rtc` build is unofficial. See the upstream and fork repositories below.
 - `config/cameras.yaml` contains the Xiaomi account ID, region, camera DIDs, labels, and ports. It is **gitignored**; the tracked `config/cameras.example.yaml` contains placeholders only. Never commit the real file.
@@ -687,6 +738,36 @@ Re-authenticate with the patched `go2rtc` WebUI or the token extractor, then upd
 - Confirm `dead_zone`; small offsets are intentionally ignored.
 - Confirm PTZ direction mapping for your model (the 2i uses `1` left, `2` right, `3` up, `4` down).
 - Verify the camera is not being held by another client.
+
+### "home reached" but the camera is at the wrong position
+
+The PTZ reply reports the position *before* the step is applied. The tracker compensates by adding `h_step`/`v_step` (defaults `3`/`9` degrees) to each reply. If home returns land one step off:
+
+- Check the real step size for your model: send the same operation twice and compare the `angle`/`elevation` in the two replies; the difference is the step.
+- Set `defaults.h_step` / `defaults.v_step` (or per-camera) to the measured values, then `docker compose up -d`.
+- A home saved with an older build may be one probe step off; position the camera and call `POST /home/set` again.
+
+### `/status` angle does not change while held
+
+`angle`/`elevation` are fed by the camera's motor-event stream. If they stay frozen while you move the camera in Mi Home:
+
+- Confirm the tracker is connected to the camera stream; the feed uses the same go2rtc process.
+- Check `position_source` in `/status`. `feed` means the value came from the camera; `command` means it is from the last PTZ reply.
+- `POST /home/read` forces a live probe (the camera jiggles right then left) and refreshes the position.
+
+### Control panel: preview says "Waiting for first frame"
+
+The preview comes from the frames the tracker already decodes, so the camera stream must be open:
+
+- Press **Start** if the camera is on standby.
+- Check `/status` for `state: "running"` and a `frames` counter that increases.
+- If the stream keeps timing out, the camera is unreachable; see "Camera not connecting".
+
+### Control panel not reachable on 31456
+
+- With `network_mode: host` the container binds the host port directly; check `ss -ltn | grep 31456`.
+- If the port is taken, change `web.port` in `cameras.yaml` and restart.
+- From another network, tunnel it: `ssh -L 31456:127.0.0.1:31456 user@host`.
 
 ### Tracking is slow
 

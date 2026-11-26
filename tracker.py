@@ -2,6 +2,7 @@
 import argparse
 import faulthandler
 import gc
+import io
 import json
 import os
 import re
@@ -21,6 +22,10 @@ faulthandler.register(signal.SIGUSR1)
 
 np = None
 ort = None
+try:
+    from PIL import Image
+except Exception:
+    Image = None
 
 
 def load_ml():
@@ -43,6 +48,12 @@ PTZ_LOCK = threading.Lock()
 LOCK = threading.Lock()
 WORKER = None
 LABEL = ""
+LAST_CMD_AT = 0.0
+LATEST_FRAME = None
+LATEST_FRAME_TS = 0.0
+FRAME_LOCK = threading.Lock()
+SNAP_LOCK = threading.Lock()
+SNAP_CACHE = (0.0, None)
 STATE = {
     "label": "",
     "state": "paused",
@@ -59,6 +70,8 @@ STATE = {
     "stream_ip": None,
     "angle": None,
     "elevation": None,
+    "position_ts": None,
+    "position_source": None,
     "home": None,
     "returning": False,
     "hold": False,
@@ -74,10 +87,74 @@ def log(msg):
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {prefix}{msg}", flush=True)
 
 
+def latest_snapshot():
+    global SNAP_CACHE
+    if Image is None:
+        return None, "pillow not installed"
+    with FRAME_LOCK:
+        frame, ts = LATEST_FRAME, LATEST_FRAME_TS
+    if frame is None or now() - ts > 3.0:
+        return None, "no frame"
+    with SNAP_LOCK:
+        cache_ts, cache = SNAP_CACHE
+        if cache is None or cache_ts != ts:
+            buf = io.BytesIO()
+            try:
+                Image.fromarray(frame).save(buf, format="JPEG", quality=72)
+            except Exception as exc:
+                return None, f"encode failed: {exc}"
+            cache = buf.getvalue()
+            SNAP_CACHE = (ts, cache)
+    return cache, None
+
+
 def set_state(state, reason=""):
     with LOCK:
         STATE["state"] = state
         STATE["reason"] = reason
+
+
+class PositionFeed(threading.Thread):
+    """Follow the camera's motor-event stream so STATE tracks the real position
+    even when the tracker sends no PTZ command (while held, or when the camera
+    is moved from the Mi Home app)."""
+
+    def __init__(self, cfg):
+        super().__init__(daemon=True)
+        self.cfg = cfg
+
+    def run(self):
+        url = (
+            f"{self.cfg.go2rtc_api}/api/xiaomi/motion"
+            f"?src={urllib.parse.quote(self.cfg.stream_name)}"
+        )
+        while True:
+            try:
+                with urllib.request.urlopen(url, timeout=120) as resp:
+                    for raw in resp:
+                        line = raw.decode("utf-8", "replace").strip()
+                        if line.startswith("data:"):
+                            self._apply(line[5:].strip())
+            except Exception:
+                pass
+            time.sleep(2)
+
+    def _apply(self, payload):
+        # Ignore the echo of our own command while its compensated state stands.
+        if not payload or now() - LAST_CMD_AT < max(2.0, self.cfg.settle):
+            return
+        try:
+            text = json.loads(payload).get("text") or ""
+        except Exception:
+            return
+        match = re.search(r'"angle":\s*(-?\d+).*"elevation":\s*(-?\d+)', text)
+        if not match:
+            return
+        with LOCK:
+            STATE["angle"] = int(match.group(1))
+            STATE["elevation"] = int(match.group(2))
+            STATE["position_ts"] = now()
+            STATE["position_source"] = "feed"
 
 
 def exec_standby():
@@ -140,6 +217,7 @@ class Reader(threading.Thread):
         self.proc = None
 
     def run(self):
+        global LATEST_FRAME, LATEST_FRAME_TS
         size = INPUT * INPUT * 3
         vf = (f"fps={self.fps},scale={INPUT}:{INPUT}:force_original_aspect_ratio=decrease,"
               f"pad={INPUT}:{INPUT}:(ow-iw)/2:(oh-ih)/2")
@@ -164,9 +242,13 @@ class Reader(threading.Thread):
                 time.sleep(1)
                 continue
             frame = np.frombuffer(buf, dtype=np.uint8).reshape(INPUT, INPUT, 3)
+            ts = now()
             with self.lock:
                 self.frame = frame
-                self.ts = now()
+                self.ts = ts
+            with FRAME_LOCK:
+                LATEST_FRAME = frame
+                LATEST_FRAME_TS = ts
 
     def _close(self):
         if self.proc is not None:
@@ -340,8 +422,7 @@ class Worker(threading.Thread):
                 with LOCK:
                     STATE["frames"] += 1
                 if FORCE_HOME.is_set():
-                    self._home_step()
-                    if self.is_home:
+                    if self._home_step():
                         FORCE_HOME.clear()
                         with LOCK:
                             STATE["returning"] = False
@@ -407,10 +488,12 @@ class Worker(threading.Thread):
         log(f"move op={op} ex={ex:+.2f} ey={ey:+.2f}")
 
     def _send(self, op):
+        global LAST_CMD_AT
         data = urllib.parse.quote(json.dumps({"operation": op}))
         url = f"{self.cfg.api}?src={self.cfg.stream_name}&cmd=0x112&data={data}"
         req = urllib.request.Request(url, method="POST")
         with PTZ_LOCK:
+            LAST_CMD_AT = now()
             try:
                 with urllib.request.urlopen(req, timeout=15) as resp:
                     self.fail = 0
@@ -421,9 +504,23 @@ class Worker(threading.Thread):
                         reply = ""
                     match = re.search(r'"angle":\s*(-?\d+).*"elevation":\s*(-?\d+)', reply)
                     if match:
+                        angle = int(match.group(1))
+                        elevation = int(match.group(2))
+                        # The camera reports the position *before* applying the
+                        # step, so add the step to keep STATE at the real position.
+                        if op == self.cfg.op_left:
+                            angle += self.cfg.h_step
+                        elif op == self.cfg.op_right:
+                            angle -= self.cfg.h_step
+                        elif op == self.cfg.op_up:
+                            elevation += self.cfg.v_step
+                        elif op == self.cfg.op_down:
+                            elevation -= self.cfg.v_step
                         with LOCK:
-                            STATE["angle"] = int(match.group(1))
-                            STATE["elevation"] = int(match.group(2))
+                            STATE["angle"] = int(round(angle))
+                            STATE["elevation"] = int(round(elevation))
+                            STATE["position_ts"] = now()
+                            STATE["position_source"] = "command"
                     return resp.status == 200
             except Exception as exc:
                 self.fail += 1
@@ -431,17 +528,20 @@ class Worker(threading.Thread):
                 return False
 
     def _home_step(self):
-        if HOME_SETTING.is_set() or HOLD.is_set() or not self.home:
-            return
+        """Send at most one step toward home. Return True when within tolerance."""
+        if not self.home:
+            return False
+        if HOME_SETTING.is_set() or HOLD.is_set():
+            return False
         if now() - self.last_home_step < self.cfg.home_settle:
-            return
+            return False
         with LOCK:
             angle = STATE["angle"]
             elevation = STATE["elevation"]
         if angle is None or elevation is None:
             self._send(self.cfg.op_right)
             self.last_home_step = now()
-            return
+            return False
         home_angle = self.home.get("angle")
         home_elevation = self.home.get("elevation")
         tolerance = self.cfg.home_tolerance
@@ -455,18 +555,20 @@ class Worker(threading.Thread):
                 self.is_home = True
             with LOCK:
                 STATE["returning"] = False
-            return
+            return True
+        self.is_home = False
         if self.home_steps >= self.cfg.home_max_steps:
             log("home: step limit reached")
             with LOCK:
                 STATE["returning"] = False
-            return
+            return False
         with LOCK:
             STATE["returning"] = True
         self._send(op)
         self.home_steps += 1
         self.last_home_step = now()
         log(f"home step op={op} {angle}/{elevation} -> {home_angle}/{home_elevation}")
+        return False
 
     def _probe(self):
         with LOCK:
@@ -568,6 +670,43 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/status":
             with LOCK:
                 self._json(200, dict(STATE))
+        elif path == "/snapshot":
+            body, err = latest_snapshot()
+            if err:
+                self._json(503, {"error": err})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/move":
+            if WORKER is None or not WORKER.is_alive():
+                self._json(409, {"error": "start tracker first"})
+                return
+            if HOME_SETTING.is_set():
+                self._json(409, {"error": "busy"})
+                return
+            query = parse_qs(urlparse(self.path).query)
+            direction = (query.get("dir") or [""])[0].lower()
+            op = {
+                "left": self.cfg.op_left,
+                "right": self.cfg.op_right,
+                "up": self.cfg.op_up,
+                "down": self.cfg.op_down,
+            }.get(direction)
+            if op is None:
+                self._json(400, {"error": "dir must be left/right/up/down"})
+                return
+            ok = WORKER._send(op)
+            with LOCK:
+                self._json(200 if ok else 502, {
+                    "ok": ok,
+                    "dir": direction,
+                    "angle": STATE["angle"],
+                    "elevation": STATE["elevation"],
+                })
         elif path == "/start":
             try:
                 started = start_worker(self.cfg)
@@ -650,8 +789,8 @@ def main():
     p.add_argument("--xiaomi-region", default="")
     p.add_argument("--xiaomi-did", default="")
     p.add_argument("--no-ip-refresh", action="store_true")
-    p.add_argument("--model", default="/home/shubham/work/go2rtc-xiaomi/tracker/yolo11n.onnx")
-    p.add_argument("--ffmpeg", default="/home/shubham/work/softwares/test/ffmpeg-master-latest-linux64-gpl/bin/ffmpeg")
+    p.add_argument("--model", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "yolo11n.onnx"))
+    p.add_argument("--ffmpeg", default="ffmpeg")
     p.add_argument("--src-width", type=int, default=1920)
     p.add_argument("--src-height", type=int, default=1080)
     p.add_argument("--fps", type=float, default=4.0)
@@ -664,6 +803,8 @@ def main():
     p.add_argument("--home-tolerance", type=float, default=5.0)
     p.add_argument("--home-settle", type=float, default=4.0)
     p.add_argument("--home-max-steps", type=int, default=80)
+    p.add_argument("--h-step", type=float, default=3.0)
+    p.add_argument("--v-step", type=float, default=9.0)
     p.add_argument("--dead-zone", type=float, default=0.12)
     p.add_argument("--settle", type=float, default=2.0)
     p.add_argument("--stream-timeout", type=float, default=15.0)
@@ -690,6 +831,7 @@ def main():
     except Exception:
         pass
     srv = ThreadingHTTPServer((args.listen, args.port), Handler)
+    PositionFeed(args).start()
     log(f"tracker control on http://{args.listen}:{args.port}")
     if not args.no_autostart:
         start_worker(args)

@@ -13,6 +13,7 @@ CONFIG_FILE = os.environ.get("CONFIG_FILE", "/config/cameras.yaml")
 GO2RTC_CONFIG = "/config/go2rtc.yaml"
 GO2RTC_BIN = "/usr/local/bin/go2rtc"
 TRACKER = "/app/tracker.py"
+WEB = "/app/web.py"
 FFMPEG = "/usr/bin/ffmpeg"
 MODEL = "/app/yolo11n.onnx"
 API = "http://127.0.0.1:1984/api/xiaomi/command"
@@ -101,6 +102,13 @@ def validate(cfg, go2rtc):
                 path = os.path.join("/config", home_file)
                 if not os.path.exists(path):
                     warnings.append(f"{label}: home file {path} does not exist yet")
+    web = cfg.get("web") or {}
+    wport = web.get("port")
+    if wport is not None:
+        if not isinstance(wport, int) or not (1 <= wport <= 65535):
+            errors.append(f"web: invalid port {wport}")
+        elif wport in ports:
+            errors.append(f"web: port {wport} already used by {ports[wport]}")
     return errors, warnings
 
 
@@ -144,6 +152,8 @@ def tracker_args(cfg, label, cam):
         ("min_area", "--min-area"),
         ("conf", "--conf"),
         ("max_steps_min", "--max-steps-min"),
+        ("h_step", "--h-step"),
+        ("v_step", "--v-step"),
     ):
         value = opt(cfg, cam, key, None)
         if value is not None:
@@ -163,6 +173,19 @@ def spawn_tracker(cfg, label, cam):
 def spawn_go2rtc():
     log("starting go2rtc")
     return subprocess.Popen([GO2RTC_BIN, "-config", GO2RTC_CONFIG])
+
+
+def spawn_web(cfg):
+    web = cfg.get("web") or {}
+    listen = web.get("listen", "0.0.0.0")
+    port = int(web.get("port", 31456))
+    log(f"starting web ui on http://{listen}:{port}")
+    return subprocess.Popen([
+        sys.executable, WEB,
+        "--config", CONFIG_FILE,
+        "--listen", str(listen),
+        "--port", str(port),
+    ])
 
 
 def stop_child(proc, name):
@@ -194,6 +217,8 @@ def check():
     for label, cam in cameras.items():
         mode = "tracking" if cam.get("run_tracking") else "standby"
         log(f"{label}: port={cam.get('port')} stream={cam.get('stream')} startup={mode}")
+    web = cfg.get("web") or {}
+    log(f"web: listen={web.get('listen', '0.0.0.0')} port={web.get('port', 31456)}")
     return 0 if not errors else 1
 
 
@@ -225,6 +250,9 @@ def main():
         proc = spawn_tracker(cfg, label, cam)
         CHILDREN[label] = {"proc": proc, "backoff": 5, "next": 0.0, "started": time.time()}
 
+    web = spawn_web(cfg)
+    CHILDREN["web"] = {"proc": web, "backoff": 5, "next": 0.0, "started": time.time()}
+
     try:
         while not STOP:
             time.sleep(1)
@@ -251,6 +279,8 @@ def main():
                     continue
                 if name == "go2rtc":
                     info["proc"] = spawn_go2rtc()
+                elif name == "web":
+                    info["proc"] = spawn_web(cfg)
                 else:
                     info["proc"] = spawn_tracker(cfg, name, cameras[name])
                 info["started"] = time.time()
