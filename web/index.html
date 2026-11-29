@@ -83,19 +83,7 @@
   .side{grid-column:2; grid-row:2}
 
   .preview{position:relative; aspect-ratio:16/9; background:#05080c}
-  .preview img{width:100%; height:100%; object-fit:cover; display:block}
-  .preview-overlay{
-    position:absolute; inset:0; display:grid; place-items:center; padding:14px;
-    background:#05080c; color:var(--muted); font-size:13px; text-align:center;
-  }
-  .preview-overlay.hidden{display:none}
-  .preview-tag{
-    position:absolute; left:10px; top:10px; display:flex; align-items:center; gap:6px;
-    padding:4px 9px; border-radius:999px; font-size:11px; font-weight:600;
-    background:rgba(5,8,12,.66); color:var(--muted);
-  }
-  .preview-tag .dot{width:7px; height:7px; border-radius:50%; background:var(--muted)}
-  .preview-tag.live{color:var(--green)} .preview-tag.live .dot{background:var(--green)}
+  .preview iframe{width:100%; height:100%; border:0; display:block; background:#05080c}
 
   .rows{display:grid; grid-template-columns:auto 1fr; gap:9px 16px; margin:0}
   .rows dt{color:var(--muted); font-size:13px}
@@ -174,9 +162,7 @@
     <div class="detail-grid">
       <div class="panel preview-wrap">
         <div class="preview">
-          <img id="preview-img" alt="">
-          <div class="preview-tag" id="preview-tag"><span class="dot"></span><span id="preview-tag-text">preview</span></div>
-          <div class="preview-overlay" id="preview-overlay">Connecting…</div>
+          <iframe id="player" title="Live preview" allow="autoplay; fullscreen; picture-in-picture" allowfullscreen></iframe>
         </div>
       </div>
 
@@ -241,7 +227,7 @@
 <div class="toast" id="toast"></div>
 
 <script>
-const state = { cameras: [], selected: null, busy: false, previewBusy: false, imgUrl: null, lastOk: null, initialized: false };
+const state = { cameras: [], selected: null, busy: false, initialized: false };
 const $ = (id) => document.getElementById(id);
 
 function toast(msg, err=false) {
@@ -344,6 +330,9 @@ function renderHome() {
 function openCamera(label) {
   state.selected = label;
   history.replaceState(null, '', '#' + encodeURIComponent(label));
+  const cam = current();
+  const stream = cam && (cam.preview_stream || cam.stream);
+  $('player').src = stream ? `/go2rtc/stream.html?src=${encodeURIComponent(stream)}` : 'about:blank';
   $('home-view').hidden = true;
   $('detail-view').hidden = false;
   window.scrollTo({ top: 0 });
@@ -355,9 +344,7 @@ function showHome() {
   history.replaceState(null, '', location.pathname + location.search);
   $('detail-view').hidden = true;
   $('home-view').hidden = false;
-  if (state.imgUrl) { URL.revokeObjectURL(state.imgUrl); state.imgUrl = null; }
-  const img = $('preview-img');
-  if (img) img.removeAttribute('src');
+  $('player').src = 'about:blank';
 }
 
 function updateDetail() {
@@ -400,20 +387,6 @@ function updateDetail() {
                  ((a.startsWith('home/')) && !active);
   });
   document.querySelectorAll('[data-move]').forEach(b => { b.disabled = state.busy || !active; });
-
-  const overlay = $('preview-overlay');
-  const tag = $('preview-tag');
-  if (running) {
-    tag.classList.add('live');
-    $('preview-tag-text').textContent = 'live';
-    if (state.lastOk) overlay.classList.add('hidden');
-    else { overlay.classList.remove('hidden'); overlay.textContent = 'Waiting for first frame…'; }
-  } else {
-    tag.classList.remove('live');
-    $('preview-tag-text').textContent = 'offline';
-    overlay.classList.remove('hidden');
-    overlay.textContent = paused ? 'Standby — press Start to view' : 'Stream unavailable';
-  }
 }
 
 async function act(action) {
@@ -448,35 +421,6 @@ async function move(dir) {
   }
 }
 
-async function previewTick() {
-  if (!state.selected || state.previewBusy) return;
-  const cam = current();
-  if (!cam || !cam.status || cam.status.state !== 'running') { state.lastOk = null; return; }
-  state.previewBusy = true;
-  try {
-    const r = await fetch(`/api/cameras/${encodeURIComponent(state.selected)}/snapshot?t=${Date.now()}`, { cache: 'no-store' });
-    if (!r.ok) throw new Error('no frame');
-    const blob = await r.blob();
-    const url = URL.createObjectURL(blob);
-    const old = state.imgUrl;
-    const img = $('preview-img');
-    img.src = url;
-    state.imgUrl = url;
-    state.lastOk = Date.now();
-    if (old) URL.revokeObjectURL(old);
-    $('preview-overlay').classList.add('hidden');
-  } catch (e) {
-    state.lastOk = null;
-    if (state.selected) {
-      const overlay = $('preview-overlay');
-      overlay.classList.remove('hidden');
-      overlay.textContent = 'Waiting for first frame…';
-    }
-  } finally {
-    state.previewBusy = false;
-  }
-}
-
 $('back').onclick = showHome;
 $('detail-view').addEventListener('click', (e) => {
   const a = e.target.closest('[data-action]');
@@ -487,7 +431,6 @@ $('detail-view').addEventListener('click', (e) => {
 
 load();
 setInterval(load, 2000);
-setInterval(previewTick, 300);
 </script>
 </body>
 </html>

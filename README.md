@@ -339,8 +339,9 @@ ssh -L 1984:127.0.0.1:1984 -L 8554:127.0.0.1:8554 user@host
 
 `web.py` is started by the supervisor and serves one responsive page. It lists
 the cameras from `cameras.yaml`, aggregates each tracker's `/status`, proxies
-control calls to the per-camera trackers on loopback, and proxies the tracker's
-`/snapshot` JPEG for the preview. It does not expose go2rtc.
+control calls to the per-camera trackers on loopback, and proxies go2rtc's
+player under `/go2rtc/` (HTTP and the `/api/ws` WebSocket). go2rtc itself stays
+bound to `127.0.0.1`; only the panel port is exposed.
 
 Open:
 
@@ -351,11 +352,13 @@ http://<host-ip>:31456
 - **Home:** one card per camera with state, angle/elevation, and a hold badge.
 - **Camera page:** live preview in the upper-right quarter, status, hold/release,
   set home, go home, read position, start/stop, and a pan/tilt D-pad.
-- The preview is a JPEG refreshed about three times a second from the frames the
-  detector already decodes. It requires the tracker to be running; press **Start**
-  for a standby camera.
-- For full-rate playback use the go2rtc `stream.html` links under
-  [Live view](#live-view).
+- The preview embeds go2rtc's `stream.html` (WebRTC, falling back to MSE), so it
+  is a real video stream, not a snapshot. It uses `<stream>_h264`
+  (`preview_stream`, default `<stream>_h264`); define that H.264 transcode in
+  `go2rtc.yaml` for browser compatibility. The transcode starts on demand while
+  the camera page is open.
+- The preview is independent of tracking state; Start/Stop only controls the
+  detector and PTZ automation.
 
 `web.listen` and `web.port` are optional in `cameras.yaml` (defaults
 `0.0.0.0:31456`). The panel is **unauthenticated**: keep it on the LAN, or set
@@ -381,6 +384,7 @@ Copy from `config/cameras.example.yaml`; the real file is never committed.
 | `defaults.v_step` | degrees | no | Vertical degrees moved per PTZ step, used to compensate the lagging reply (default `9`). |
 | `web.listen` | string | no | Control-panel bind address (default `0.0.0.0`). |
 | `web.port` | int | no | Control-panel port (default `31456`). |
+| `cameras.<label>.preview_stream` | string | no | go2rtc stream used by the panel preview (default `<stream>_h264`). |
 | `cameras.<label>` | mapping | yes | One entry per camera. The key is the label used in logs and status. |
 | `run_tracking` | bool | no | Start tracking at process startup (default `false`). |
 | `stream` | string | yes | `go2rtc` stream name. |
@@ -755,13 +759,14 @@ The PTZ reply reports the position *before* the step is applied. The tracker com
 - Check `position_source` in `/status`. `feed` means the value came from the camera; `command` means it is from the last PTZ reply.
 - `POST /home/read` forces a live probe (the camera jiggles right then left) and refreshes the position.
 
-### Control panel: preview says "Waiting for first frame"
+### Control panel: preview is black
 
-The preview comes from the frames the tracker already decodes, so the camera stream must be open:
+The preview is go2rtc's player, not a tracker snapshot, so it needs a browser-compatible stream:
 
-- Press **Start** if the camera is on standby.
-- Check `/status` for `state: "running"` and a `frames` counter that increases.
-- If the stream keeps timing out, the camera is unreachable; see "Camera not connecting".
+- Confirm `preview_stream` exists in `go2rtc.yaml`. The default is `<stream>_h264` (for example `cam34_h264`); the source is HEVC, which most browsers cannot play directly.
+- The `_h264` transcode starts on demand; allow a few seconds after opening the camera page.
+- Check `http://<host-ip>:31456/go2rtc/stream.html?src=<preview_stream>` directly. If that is black too, the issue is the go2rtc stream, not the panel.
+- Over an SSH tunnel that forwards only `31456`, WebRTC media (UDP `8555`) cannot reach the browser; the player should fall back to MSE over the proxied WebSocket. If it does not, tunnel `8555/udp` or open the page on the LAN.
 
 ### Control panel not reachable on 31456
 

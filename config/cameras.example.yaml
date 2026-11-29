@@ -18,6 +18,7 @@ cameras:
   livingroom:
     run_tracking: true
     stream: cam34
+    # preview_stream: cam34_h264   # defaults to <stream>_h264
     did: "<CAMERA_DID>"
     port: 8099
     home_file: livingroom.json

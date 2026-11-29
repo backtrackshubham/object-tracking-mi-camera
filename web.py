@@ -8,6 +8,8 @@ No third-party web framework: only the standard library plus PyYAML.
 import argparse
 import json
 import os
+import select
+import socket
 import sys
 import time
 import urllib.error
@@ -21,6 +23,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 INDEX = os.path.join(HERE, "web", "index.html")
 CAMERAS = {}
 TRACKER_HOST = "127.0.0.1"
+GO2RTC_HOST = "127.0.0.1"
+GO2RTC_PORT = 1984
+GO2RTC_ALLOWED = {"/stream.html", "/video-stream.js", "/video-rtc.js", "/api/ws"}
 
 
 def log(msg):
@@ -40,6 +45,9 @@ def load_config(path):
             "label": label,
             "port": int(cam["port"]),
             "stream": cam.get("stream"),
+            "preview_stream": cam.get("preview_stream") or (
+                f"{cam['stream']}_h264" if cam.get("stream") else None
+            ),
             "home_file": cam.get("home_file"),
             "run_tracking": bool(cam.get("run_tracking")),
         }
@@ -101,10 +109,84 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send(500, {"error": f"ui missing: {exc}"})
 
+    def _go2rtc_allowed(self):
+        path = urllib.parse.urlparse(self.path).path
+        if not path.startswith("/go2rtc/"):
+            return False
+        return path[len("/go2rtc"):] in GO2RTC_ALLOWED
+
+    def _proxy_go2rtc(self, parsed):
+        if not self._go2rtc_allowed():
+            self._send(404, {"error": "not found"})
+            return
+        path = parsed.path[len("/go2rtc"):] or "/"
+        url = f"http://{GO2RTC_HOST}:{GO2RTC_PORT}{path}"
+        if parsed.query:
+            url += f"?{parsed.query}"
+        try:
+            with urllib.request.urlopen(url, timeout=10) as resp:
+                self._send(resp.status, resp.read(), resp.headers.get("Content-Type", "application/octet-stream"))
+        except urllib.error.HTTPError as exc:
+            self._send(exc.code, exc.read(), exc.headers.get("Content-Type", "text/plain"))
+        except Exception as exc:
+            self._send(502, {"error": f"go2rtc unavailable: {exc}"})
+
+    def _proxy_ws(self):
+        upstream_path = self.path[len("/go2rtc"):]
+        try:
+            upstream = socket.create_connection((GO2RTC_HOST, GO2RTC_PORT), timeout=10)
+        except Exception as exc:
+            self._send(502, {"error": f"go2rtc unavailable: {exc}"})
+            return
+        client = self.connection
+        self.close_connection = True
+        try:
+            lines = [
+                f"GET {upstream_path} HTTP/1.1",
+                f"Host: {GO2RTC_HOST}:{GO2RTC_PORT}",
+                "Upgrade: websocket",
+                "Connection: Upgrade",
+                f"Sec-WebSocket-Key: {self.headers.get('Sec-WebSocket-Key', '')}",
+                "Sec-WebSocket-Version: 13",
+            ]
+            protocol = self.headers.get("Sec-WebSocket-Protocol")
+            if protocol:
+                lines.append(f"Sec-WebSocket-Protocol: {protocol}")
+            upstream.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = upstream.recv(4096)
+                if not chunk:
+                    return
+                buf += chunk
+            head, _, rest = buf.partition(b"\r\n\r\n")
+            self.wfile.write(head + b"\r\n\r\n")
+            self.wfile.flush()
+            if not head.startswith(b"HTTP/1.1 101"):
+                return
+            if rest:
+                client.sendall(rest)
+            while True:
+                ready, _, _ = select.select([client, upstream], [], [], 60)
+                for sock in ready:
+                    data = sock.recv(65536)
+                    if not data:
+                        return
+                    (upstream if sock is client else client).sendall(data)
+        except Exception:
+            pass
+        finally:
+            try:
+                upstream.close()
+            except Exception:
+                pass
+
     def _handle(self, method):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
-        if path in ("/", "/index.html"):
+        if path.startswith("/go2rtc/"):
+            self._proxy_go2rtc(parsed)
+        elif path in ("/", "/index.html"):
             self._index()
         elif path == "/healthz":
             self._send(200, {"ok": True, "cameras": list(CAMERAS)})
@@ -131,7 +213,13 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, {"error": "not found"})
 
     def do_GET(self):
-        self._handle("GET")
+        if self.headers.get("Upgrade", "").lower() == "websocket":
+            if self._go2rtc_allowed():
+                self._proxy_ws()
+            else:
+                self._send(404, {"error": "not found"})
+        else:
+            self._handle("GET")
 
     def do_POST(self):
         self._handle("POST")
